@@ -2,9 +2,14 @@ import { App } from "@slack/bolt";
 import { config } from "./config";
 import { parseGitHubPRUrl } from "./github";
 import { getOctokit } from "./github";
-import { insertTrackedPR, findByGitHubPR } from "./database";
+import { insertTrackedPR, findByGitHubPR, findByChannel } from "./database";
 
 export function registerSlashCommand(app: App): void {
+  registerPRCommand(app);
+  registerPRsCommand(app);
+}
+
+function registerPRCommand(app: App): void {
   app.command("/pr", async ({ command, ack, respond, client }) => {
     await ack();
 
@@ -95,8 +100,43 @@ export function registerSlashCommand(app: App): void {
       github_pr_id: prNumber,
       github_repo: fullRepo,
       slack_channel_id: command.channel_id,
+      slack_channel_name: command.channel_name,
       slack_message_ts: result.ts,
       created_by_slack_user: command.user_id,
+    });
+  });
+}
+
+function registerPRsCommand(app: App): void {
+  app.command("/prs", async ({ command, ack, respond }) => {
+    await ack();
+
+    const trackedPRs = findByChannel(command.channel_id);
+
+    if (trackedPRs.length === 0) {
+      await respond({
+        response_type: "ephemeral",
+        text: "No active PRs are being tracked in this channel.",
+      });
+      return;
+    }
+
+    const prList = trackedPRs
+      .map((pr, i) => {
+        const prUrl = `https://github.com/${pr.github_repo}/pull/${pr.github_pr_id}`;
+        return `${i + 1}. <${prUrl}|${pr.github_repo}#${pr.github_pr_id}> - submitted by <@${pr.created_by_slack_user}>`;
+      })
+      .join("\n");
+
+    const message = [
+      `*Active PRs in #${command.channel_name}:*`,
+      "",
+      prList,
+    ].join("\n");
+
+    await respond({
+      response_type: "ephemeral",
+      text: message,
     });
   });
 }
