@@ -24,7 +24,7 @@ async function main() {
     req.on("data", (chunk) => (data += chunk));
     req.on("end", () => {
       (req as any).rawBody = data;
-      req.body = JSON.parse(data);
+      req.body = data ? JSON.parse(data) : {};
       next();
     });
   });

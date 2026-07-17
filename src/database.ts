@@ -32,7 +32,8 @@ export async function initDatabase(): Promise<void> {
       slack_channel_name TEXT NOT NULL DEFAULT '',
       slack_message_ts TEXT NOT NULL,
       created_by_slack_user TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open'
     )
   `);
 
@@ -41,6 +42,12 @@ export async function initDatabase(): Promise<void> {
   const hasChannelName = columns[0]?.values.some((col) => col[1] === "slack_channel_name");
   if (!hasChannelName) {
     db.run(`ALTER TABLE tracked_prs ADD COLUMN slack_channel_name TEXT NOT NULL DEFAULT ''`);
+  }
+
+  // Migration: add status column for existing databases
+  const hasStatus = columns[0]?.values.some((col) => col[1] === "status");
+  if (!hasStatus) {
+    db.run(`ALTER TABLE tracked_prs ADD COLUMN status TEXT NOT NULL DEFAULT 'open'`);
   }
 
   db.run(`
@@ -56,6 +63,16 @@ export async function initDatabase(): Promise<void> {
   saveDatabase();
 }
 
+export enum Reaction {
+  Eyes = "eyes",
+  Approved = "github-approve",
+  ChangesRequested = "git-changes-requested",
+  Merged = "github-merged",
+  Closed = "no_entry_sign",
+  Comment = "speech_balloon",
+  Rejected = "x",
+}
+
 export interface TrackedPR {
   id: string;
   github_pr_id: number;
@@ -65,6 +82,7 @@ export interface TrackedPR {
   slack_message_ts: string;
   created_by_slack_user: string;
   created_at: string;
+  status: string;
 }
 
 export function insertTrackedPR(params: {
@@ -78,10 +96,12 @@ export function insertTrackedPR(params: {
   const id = uuidv4();
   const created_at = new Date().toISOString();
 
+  const status = "open";
+
   db.run(
-    `INSERT INTO tracked_prs (id, github_pr_id, github_repo, slack_channel_id, slack_channel_name, slack_message_ts, created_by_slack_user, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, params.github_pr_id, params.github_repo, params.slack_channel_id, params.slack_channel_name, params.slack_message_ts, params.created_by_slack_user, created_at]
+    `INSERT INTO tracked_prs (id, github_pr_id, github_repo, slack_channel_id, slack_channel_name, slack_message_ts, created_by_slack_user, created_at, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, params.github_pr_id, params.github_repo, params.slack_channel_id, params.slack_channel_name, params.slack_message_ts, params.created_by_slack_user, created_at, status]
   );
 
   saveDatabase();
@@ -90,14 +110,18 @@ export function insertTrackedPR(params: {
     id,
     ...params,
     created_at,
+    status,
   };
 }
 
-export function findByGitHubPR(repo: string, prId: number): TrackedPR | undefined {
-  const stmt = db.prepare(
-    `SELECT * FROM tracked_prs WHERE github_repo = ? AND github_pr_id = ? LIMIT 1`
-  );
-  stmt.bind([repo, prId]);
+export function findByGitHubPR(repo: string, prId: number, channelId?: string): TrackedPR | undefined {
+  const query = channelId
+    ? `SELECT * FROM tracked_prs WHERE github_repo = ? AND github_pr_id = ? AND slack_channel_id = ? LIMIT 1`
+    : `SELECT * FROM tracked_prs WHERE github_repo = ? AND github_pr_id = ? LIMIT 1`;
+  const params = channelId ? [repo, prId, channelId] : [repo, prId];
+
+  const stmt = db.prepare(query);
+  stmt.bind(params);
 
   if (stmt.step()) {
     const row = stmt.getAsObject() as unknown as TrackedPR;
@@ -125,7 +149,7 @@ export function findAllByGitHubPR(repo: string, prId: number): TrackedPR[] {
 export function findByChannel(channelId: string): TrackedPR[] {
   const results: TrackedPR[] = [];
   const stmt = db.prepare(
-    `SELECT * FROM tracked_prs WHERE slack_channel_id = ? ORDER BY created_at DESC`
+    `SELECT * FROM tracked_prs WHERE slack_channel_id = ? AND status = 'open' ORDER BY created_at DESC`
   );
   stmt.bind([channelId]);
 
@@ -134,4 +158,25 @@ export function findByChannel(channelId: string): TrackedPR[] {
   }
   stmt.free();
   return results;
+}
+
+export function updatePRStatus(repo: string, prId: number, status: string): void {
+  db.run(
+    `UPDATE tracked_prs SET status = ? WHERE github_repo = ? AND github_pr_id = ?`,
+    [status, repo, prId]
+  );
+  saveDatabase();
+}
+
+export function deleteTrackedPR(id: string): void {
+  db.run(`DELETE FROM tracked_prs WHERE id = ?`, [id]);
+  saveDatabase();
+}
+
+export function deleteByMessageTs(channelId: string, messageTs: string): void {
+  db.run(
+    `DELETE FROM tracked_prs WHERE slack_channel_id = ? AND slack_message_ts = ?`,
+    [channelId, messageTs]
+  );
+  saveDatabase();
 }

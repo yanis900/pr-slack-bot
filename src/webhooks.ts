@@ -2,16 +2,22 @@ import { Request, Response, Router } from "express";
 import crypto from "crypto";
 import { WebClient } from "@slack/web-api";
 import { config } from "./config";
-import { findAllByGitHubPR, TrackedPR } from "./database";
+import { findAllByGitHubPR, TrackedPR, updatePRStatus, Reaction } from "./database";
+import { getOctokit } from "./github";
 
 const router = Router();
 
-function verifyWebhookSignature(payload: string, signature: string | undefined): boolean {
+function verifyWebhookSignature(
+  payload: string,
+  signature: string | undefined,
+): boolean {
   if (!signature) return false;
-  const expected = "sha256=" + crypto
-    .createHmac("sha256", config.github.webhookSecret)
-    .update(payload)
-    .digest("hex");
+  const expected =
+    "sha256=" +
+    crypto
+      .createHmac("sha256", config.github.webhookSecret)
+      .update(payload)
+      .digest("hex");
   return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
 }
 
@@ -62,11 +68,47 @@ async function handlePullRequestReview(payload: any): Promise<void> {
 
   for (const tracked of trackedPRs) {
     if (review.state === "approved") {
-      await removeReaction(tracked, "x");
-      await addReaction(tracked, "white_check_mark");
+      await removeReaction(tracked, Reaction.Rejected);
+      await addReaction(tracked, Reaction.Approved);
     } else if (review.state === "changes_requested") {
-      await removeReaction(tracked, "white_check_mark");
-      await addReaction(tracked, "x");
+      await removeReaction(tracked, Reaction.Approved);
+      await addReaction(tracked, Reaction.ChangesRequested);
+    }
+  }
+}
+
+async function handlePullRequestReviewDismissed(payload: any): Promise<void> {
+  const repo = extractRepo(payload);
+  const [owner, repoName] = repo.split("/");
+  const prNumber = payload.pull_request.number;
+
+  const trackedPRs = findAllByGitHubPR(repo, prNumber);
+  if (trackedPRs.length === 0) return;
+
+  // Fetch remaining reviews to determine which reactions should stay
+  const octokit = await getOctokit(owner, repoName);
+  const { data: reviews } = await octokit.rest.pulls.listReviews({
+    owner: owner,
+    repo: repoName,
+    pull_number: prNumber,
+  });
+
+  const latestByUser = new Map<string, string>();
+  for (const review of reviews) {
+    const user = review.user?.login ?? "";
+    if (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED") {
+      latestByUser.set(user, review.state);
+    }
+  }
+
+  const reviewStates = new Set(latestByUser.values());
+
+  for (const tracked of trackedPRs) {
+    if (!reviewStates.has("APPROVED")) {
+      await removeReaction(tracked, Reaction.Approved);
+    }
+    if (!reviewStates.has("CHANGES_REQUESTED")) {
+      await removeReaction(tracked, Reaction.ChangesRequested);
     }
   }
 }
@@ -88,7 +130,43 @@ async function handleComment(payload: any): Promise<void> {
   if (trackedPRs.length === 0) return;
 
   for (const tracked of trackedPRs) {
-    await addReaction(tracked, "speech_balloon");
+    await addReaction(tracked, Reaction.Comment);
+  }
+}
+
+async function handleCommentDeleted(payload: any): Promise<void> {
+  const repo = extractRepo(payload);
+  const [owner, repoName] = repo.split("/");
+
+  let prNumber: number;
+  if (payload.pull_request) {
+    prNumber = payload.pull_request.number;
+  } else if (payload.issue?.pull_request) {
+    prNumber = payload.issue.number;
+  } else {
+    return;
+  }
+
+  const trackedPRs = findAllByGitHubPR(repo, prNumber);
+  if (trackedPRs.length === 0) return;
+
+  // Check if any comments remain
+  const octokit = await getOctokit(owner, repoName);
+  const { data: reviewComments } = await octokit.rest.pulls.listReviewComments({
+    owner: owner,
+    repo: repoName,
+    pull_number: prNumber,
+  });
+  const { data: issueComments } = await octokit.rest.issues.listComments({
+    owner: owner,
+    repo: repoName,
+    issue_number: prNumber,
+  });
+
+  if (reviewComments.length === 0 && issueComments.length === 0) {
+    for (const tracked of trackedPRs) {
+      await removeReaction(tracked, Reaction.Comment);
+    }
   }
 }
 
@@ -100,11 +178,14 @@ async function handlePullRequestClosed(payload: any): Promise<void> {
   const trackedPRs = findAllByGitHubPR(repo, prNumber);
   if (trackedPRs.length === 0) return;
 
+  // Update status in database
+  updatePRStatus(repo, prNumber, merged ? "merged" : "closed");
+
   for (const tracked of trackedPRs) {
     if (merged) {
-      await addReaction(tracked, "twisted_rightwards_arrows");
+      await addReaction(tracked, Reaction.Merged);
     } else {
-      await addReaction(tracked, "no_entry_sign");
+      await addReaction(tracked, Reaction.Closed);
     }
   }
 }
@@ -126,18 +207,24 @@ router.post("/github/webhooks", async (req: Request, res: Response) => {
       case "pull_request_review":
         if (payload.action === "submitted") {
           await handlePullRequestReview(payload);
+        } else if (payload.action === "dismissed") {
+          await handlePullRequestReviewDismissed(payload);
         }
         break;
 
       case "pull_request_review_comment":
         if (payload.action === "created") {
           await handleComment(payload);
+        } else if (payload.action === "deleted") {
+          await handleCommentDeleted(payload);
         }
         break;
 
       case "issue_comment":
         if (payload.action === "created") {
           await handleComment(payload);
+        } else if (payload.action === "deleted") {
+          await handleCommentDeleted(payload);
         }
         break;
 
