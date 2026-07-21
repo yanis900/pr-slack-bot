@@ -1,16 +1,18 @@
 import { App, ExpressReceiver } from "@slack/bolt";
 import { config } from "./config";
-import { initDatabase } from "./database";
-import { initGitHubApp } from "./github";
-import { registerSlashCommand } from "./slack";
-import { webhookRouter } from "./webhooks";
+import { Database } from "./database";
+import { GitHubService } from "./github";
+import { SlackCommandHandler } from "./slack";
+import { WebhookHandler } from "./webhooks";
 
 async function main() {
-  // Initialize database
-  await initDatabase();
+  // Initialize services
+  const db = new Database();
+  await db.init();
 
-  // Initialize GitHub App
-  initGitHubApp();
+  const github = new GitHubService();
+  const webhookHandler = new WebhookHandler(github, db);
+  const slackHandler = new SlackCommandHandler(github, db);
 
   // Create Express receiver for Slack Bolt + custom routes
   const receiver = new ExpressReceiver({
@@ -28,7 +30,7 @@ async function main() {
       next();
     });
   });
-  receiver.router.use(webhookRouter);
+  receiver.router.use(webhookHandler.getRouter());
 
   // Create Slack app
   const app = new App({
@@ -36,14 +38,16 @@ async function main() {
     receiver,
   });
 
-  // Register slash command
-  registerSlashCommand(app);
+  // Register slash commands
+  slackHandler.register(app);
 
   // Start server
   await app.start(config.port);
   console.log(`⚡ PR Slack Bot is running on port ${config.port}`);
   console.log(`   Slack: listening for /pr commands`);
-  console.log(`   GitHub webhooks: POST http://localhost:${config.port}/github/webhooks`);
+  console.log(
+    `   GitHub webhooks: POST http://localhost:${config.port}/github/webhooks`,
+  );
 }
 
 main().catch((err) => {
